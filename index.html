@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Rollensteuerung</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1d1118);--ink:light-dark(#1c0d15,#fff);--fill:light-dark(#ff8db8,#a81455);--btn:light-dark(#1c0d15,#fff);--btnink:light-dark(#fff,#1c0d15)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,-apple-system,Roboto,sans-serif}
+button,select{font:inherit;color:inherit;min-height:48px;border-radius:12px;border:2px solid var(--ink);background:var(--bg);padding:0 14px;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+button{font-weight:700;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+.solid,[aria-pressed=true]{background:var(--btn);color:var(--btnink)}
+main{position:relative;min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;gap:14px;padding:16px;max-width:640px;margin:auto}
+#fill{position:fixed;inset:auto 0 0 0;height:0;background:var(--fill);transition:height .25s}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+h1{font-size:20px;margin:0}
+.row{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:8px}
+#modes button,#presets button{padding:0 4px}#modes button{font-size:16px}
+#status{margin:0;font-weight:600}
+#big{flex:1;display:grid;place-content:center;text-align:center;min-height:180px}
+#val{width:100%;padding:0;border:0;border-radius:12px;background:none;color:inherit;font-family:inherit;text-align:center;font-size:clamp(96px,34vw,190px);font-weight:800;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.04em}
+#unit{font-size:22px;font-weight:600}
+.step button{min-height:84px;font-size:40px}
+input[type=range]{width:100%;height:44px;margin:0;accent-color:var(--ink)}
+dl{margin:0;text-align:center}dt{font-size:14px}dd{margin:0;font-size:26px;font-weight:800;font-variant-numeric:tabular-nums}
+details{background:var(--bg);border-radius:12px;padding:12px 14px}summary{cursor:pointer;font-weight:600}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="fill"></div>
+<main>
+  <header><h1>Rollensteuerung</h1><button id="connect" class="solid">Verbinden</button></header>
+  <p id="status" role="status">Nicht verbunden</p>
+  <div class="row" id="modes" role="group" aria-label="Modus">
+    <button data-mode="watt">Watt</button><button data-mode="res">Widerstand</button><button data-mode="grade">Steigung</button>
+  </div>
+  <div id="big"><input id="val" inputmode="decimal" enterkeyhint="done" autocomplete="off" maxlength="4" aria-label="Sollwert eintippen"><div id="unit"></div><div>Zahl antippen, um sie einzutippen</div></div>
+  <input type="range" id="slider" aria-label="Sollwert">
+  <div class="row step"><button id="minus" aria-label="Weniger">−</button><button id="plus" aria-label="Mehr">+</button></div>
+  <div class="row" id="presets" role="group" aria-label="Schnellwahl"></div>
+  <dl class="row">
+    <div><dt>Leistung</dt><dd id="power">–</dd></div><div><dt>Trittfrequenz</dt><dd id="cad">–</dd></div><div><dt>Tempo</dt><dd id="speed">–</dd></div>
+  </dl>
+  <details><summary>Hilfe</summary>
+    <p>Rolle einstecken, kurz treten und „Verbinden“ tippen. Andere Apps wie Zwift oder My E-Training vorher ganz schließen: Die Rolle erlaubt nur eine Bluetooth-Verbindung.</p>
+    <p>Falls „Widerstand“ nichts bewirkt oder falsch reagiert, hier das Datenformat umstellen oder den Modus „Steigung“ nehmen.</p>
+    <label for="format">Datenformat Widerstand</label>
+    <select id="format"><option value="16">Standard (16 Bit)</option><option value="8">Alternativ (8 Bit)</option></select>
+  </details>
+</main>
+<script>
+{
+const $ = id => document.getElementById(id);
+const FTMS = 0x1826, BIKE_DATA = 0x2ad2, RES_RANGE = 0x2ad6, POWER_RANGE = 0x2ad8, CONTROL = 0x2ad9;
+const MODES = {
+  res:   {unit: '% Widerstand', min: 0, max: 100, step: 5,  value: 20,  presets: [10, 25, 40, 60, 80]},
+  grade: {unit: '% Steigung',   min: 0, max: 12,  step: 0.5, value: 1,  presets: [0, 2, 4, 6, 8]},
+  watt:  {unit: 'Watt',         min: 0, max: 1000, top: 500, step: 5, fine: 1, value: 100, presets: [100, 150, 200, 250, 300]}
+};
+let mode = 'watt', device, control, resRange = {min: 0, max: 1000};
+let waiting = null, busy = false, dirty = false, wanted = false, lock;
+
+try {
+  const s = JSON.parse(localStorage.getItem('rolle2') || '{}');
+  if (MODES[s.mode]) mode = s.mode;
+  if (s.format === '8') $('format').value = '8';
+} catch {}
+const save = () => { try { localStorage.setItem('rolle2', JSON.stringify({mode, format: $('format').value})); } catch {} };
+const say = t => { $('status').textContent = t; };
+const fmt = v => String(v).replace('.', ',');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function draw() {
+  const m = MODES[mode];
+  $('val').value = fmt(m.value);
+  $('unit').textContent = m.unit;
+  Object.assign($('slider'), {min: m.min, max: m.top || m.max, step: m.fine || m.step});
+  $('slider').value = m.value;
+  $('fill').style.height = Math.min(100, (m.value - m.min) / ((m.top || m.max) - m.min) * 100) + '%';
+  document.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode));
+  $('presets').innerHTML = m.presets.map(p => `<button data-p="${p}" aria-pressed="${p === m.value}">${p}</button>`).join('');
+  $('connect').textContent = wanted ? 'Trennen' : 'Verbinden';
+}
+function set(v) {
+  const m = MODES[mode], q = m.fine || (mode === 'res' ? 1 : 0.1);
+  m.value = +Math.min(m.max, Math.max(m.min, Math.round(v / q) * q)).toFixed(1);
+  draw(); push();
+}
+
+// Baut den FTMS-Befehl für den aktuellen Sollwert
+function command() {
+  const v = MODES[mode].value;
+  if (mode === 'watt') { const d = new DataView(new ArrayBuffer(3)); d.setUint8(0, 0x05); d.setInt16(1, v, true); return d; }
+  if (mode === 'grade') {
+    const d = new DataView(new ArrayBuffer(7));
+    d.setUint8(0, 0x11); d.setInt16(1, 0, true); d.setInt16(3, Math.round(v * 100), true); d.setUint8(5, 40); d.setUint8(6, 51);
+    return d;
+  }
+  const raw = Math.round(resRange.min + (resRange.max - resRange.min) * v / 100);
+  if ($('format').value === '8') return new DataView(new Uint8Array([0x04, resRange.max > 255 ? Math.round(raw / 10) : raw]).buffer);
+  const d = new DataView(new ArrayBuffer(3)); d.setUint8(0, 0x04); d.setInt16(1, raw, true); return d;
+}
+// Schreibt einen Befehl und wartet auf die Antwort der Rolle (1 = ok, 0 = keine Antwort)
+async function send(data) {
+  const op = data.getUint8(0);
+  let timer;
+  const answer = new Promise(res => { waiting = {op, res}; timer = setTimeout(() => res(0), 3000); });
+  try {
+    if (control.writeValueWithResponse) await control.writeValueWithResponse(data); else await control.writeValue(data);
+    return await answer;
+  } finally { clearTimeout(timer); waiting = null; }
+}
+// Nur der neueste Sollwert zählt: schnelle Eingaben werden zusammengefasst
+async function push() {
+  dirty = true;
+  if (!control || busy) return;
+  busy = true;
+  try {
+    while (dirty && control) {
+      dirty = false;
+      const now = mode, label = fmt(MODES[mode].value) + ' ' + MODES[mode].unit;
+      let r = await send(command());
+      if (r === 5) { await send(new DataView(new Uint8Array([0]).buffer)); r = await send(command()); }
+      if (r === 3 && now === 'res' && $('format').value === '16') { $('format').value = '8'; save(); r = await send(command()); }
+      if (dirty) continue;
+      say(r === 1 ? 'Eingestellt: ' + label
+        : r === 0 ? 'Gesendet, aber die Rolle hat nicht bestätigt'
+        : r === 2 ? 'Diesen Modus unterstützt die Rolle nicht. Bitte einen anderen wählen.'
+        : 'Die Rolle hat den Wert abgelehnt (Code ' + r + ')');
+    }
+  } catch (e) { say('Senden fehlgeschlagen: ' + e.message); }
+  finally { busy = false; }
+}
+
+function onData(e) {
+  const d = e.target.value, f = d.getUint16(0, true);
+  let i = 2;
+  if (!(f & 1)) { $('speed').textContent = Math.round(d.getUint16(i, true) / 100) + ' km/h'; i += 2; }
+  if (f & 2) i += 2;
+  if (f & 4) { $('cad').textContent = Math.round(d.getUint16(i, true) / 2); i += 2; }
+  if (f & 8) i += 2;
+  if (f & 16) i += 3;
+  if (f & 32) i += 2;
+  if (f & 64) $('power').textContent = d.getInt16(i, true) + ' W';
+}
+function onAnswer(e) {
+  const d = e.target.value;
+  if (d.getUint8(0) === 0x80 && waiting && waiting.op === d.getUint8(1)) waiting.res(d.getUint8(2));
+}
+async function range(service, id) {
+  try { const v = await (await service.getCharacteristic(id)).readValue(); return {min: v.getInt16(0, true), max: v.getInt16(2, true)}; }
+  catch { return null; }
+}
+async function open() {
+  const service = await (await device.gatt.connect()).getPrimaryService(FTMS);
+  const r = await range(service, RES_RANGE); if (r && r.max > r.min) resRange = r;
+  const p = await range(service, POWER_RANGE); if (p && p.max > 50) { MODES.watt.max = p.max; MODES.watt.min = Math.max(0, p.min); MODES.watt.value = Math.min(p.max, Math.max(p.min, MODES.watt.value)); }
+  try {
+    const data = await service.getCharacteristic(BIKE_DATA);
+    data.addEventListener('characteristicvaluechanged', onData);
+    await data.startNotifications();
+  } catch {}
+  const c = await service.getCharacteristic(CONTROL);
+  c.addEventListener('characteristicvaluechanged', onAnswer);
+  await c.startNotifications();
+  control = c;
+  const ok = await send(new DataView(new Uint8Array([0x00]).buffer));
+  if (ok > 1) throw new Error('Die Rolle gibt die Steuerung nicht frei. Läuft noch eine andere App?');
+  draw(); keepAwake(); await push();
+}
+async function lost() {
+  control = null;
+  ['power', 'cad', 'speed'].forEach(i => { $(i).textContent = '–'; });
+  for (let n = 1; wanted && n <= 5; n++) {
+    say('Verbindung weg, neuer Versuch ' + n + ' von 5');
+    await sleep(1500);
+    if (!wanted) return;
+    try { await open(); return; } catch { control = null; }
+  }
+  if (wanted) { wanted = false; draw(); say('Verbindung verloren. Bitte neu verbinden.'); }
+}
+async function keepAwake() { try { lock = await navigator.wakeLock.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (control && !document.hidden) keepAwake(); });
+
+$('connect').onclick = async () => {
+  if (wanted) {
+    wanted = false; control = null;
+    if (device) device.gatt.disconnect();
+    if (lock) lock.release().catch(() => {});
+    draw(); say('Getrennt'); return;
+  }
+  if (!navigator.bluetooth) {
+    say('Dieser Browser kann kein Bluetooth. iPhone: Seite in der App „Bluefy“ öffnen. Android oder Computer: Chrome nehmen.'); return;
+  }
+  try {
+    say('Suche Rolle …');
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{services: [FTMS]}, {namePrefix: 'SUITO'}, {namePrefix: 'Suito'}, {namePrefix: 'ELITE'}], optionalServices: [FTMS]
+    });
+    wanted = true; draw(); say('Verbinde …');
+    await open();
+    device.ongattserverdisconnected = null;
+    device.removeEventListener('gattserverdisconnected', lost);
+    device.addEventListener('gattserverdisconnected', lost);
+  } catch (e) {
+    wanted = false; control = null;
+    try { device.gatt.disconnect(); } catch {}
+    draw(); say(e.name === 'NotFoundError' ? 'Keine Rolle ausgewählt' : 'Verbinden fehlgeschlagen: ' + e.message);
+  }
+};
+$('modes').onclick = e => { if (e.target.dataset.mode) { mode = e.target.dataset.mode; save(); draw(); push(); } };
+$('presets').onclick = e => { if (e.target.dataset.p) set(+e.target.dataset.p); };
+$('minus').onclick = () => set(MODES[mode].value - MODES[mode].step);
+$('plus').onclick = () => set(MODES[mode].value + MODES[mode].step);
+$('slider').oninput = e => set(+e.target.value);
+$('val').onfocus = e => e.target.select();
+$('val').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
+$('val').onchange = e => { const v = parseFloat(e.target.value.replace(',', '.')); if (Number.isFinite(v)) set(v); else draw(); };
+$('format').onchange = () => { save(); push(); };
+draw();
+}
+</script>
+</body>
+</html>
