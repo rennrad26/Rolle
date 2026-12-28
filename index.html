@@ -27,6 +27,11 @@ h1{font-size:20px;margin:0}
 .step button{min-height:84px;font-size:40px}
 input[type=range]{width:100%;height:44px;margin:0;accent-color:var(--ink)}
 dl{margin:0;text-align:center}dt{font-size:14px}dd{margin:0;font-size:26px;font-weight:800;font-variant-numeric:tabular-nums}
+dialog{width:min(560px,100%);max-width:100%;margin:auto auto 0;border:0;border-radius:20px 20px 0 0;padding:20px 16px 28px;background:var(--bg);color:var(--ink)}
+dialog::backdrop{background:#0008}
+dialog h2{margin:0;font-size:22px}dialog h3{margin:18px 0 8px;font-size:16px}
+.stackb{display:grid;gap:10px}.stackb button{min-height:60px;overflow-wrap:anywhere}
+#known button{display:flex;justify-content:space-between;align-items:center;gap:12px;text-align:left}#known small{font-weight:500;flex:none}
 details{background:var(--bg);border-radius:12px;padding:12px 14px}summary{cursor:pointer;font-weight:600}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -47,16 +52,35 @@ details{background:var(--bg);border-radius:12px;padding:12px 14px}summary{cursor
     <div><dt>Leistung</dt><dd id="power">–</dd></div><div><dt>Trittfrequenz</dt><dd id="cad">–</dd></div><div><dt>Tempo</dt><dd id="speed">–</dd></div>
   </dl>
   <details><summary>Hilfe</summary>
-    <p>Rolle einstecken, kurz treten und „Verbinden“ tippen. Andere Apps wie Zwift oder My E-Training vorher ganz schließen: Die Rolle erlaubt nur eine Bluetooth-Verbindung.</p>
+    <p>Rolle einstecken, kurz treten, „Verbinden“ tippen und im Menü „Rollen in der Nähe suchen“ wählen. Andere Apps wie Zwift oder My E-Training vorher ganz schließen: Die Rolle erlaubt nur eine Bluetooth-Verbindung.</p>
     <p>Falls „Widerstand“ nichts bewirkt oder falsch reagiert, hier das Datenformat umstellen oder den Modus „Steigung“ nehmen.</p>
     <label for="format">Datenformat Widerstand</label>
     <select id="format"><option value="16">Standard (16 Bit)</option><option value="8">Alternativ (8 Bit)</option></select>
+    <p>Version 5</p>
   </details>
 </main>
+<dialog id="menu" aria-labelledby="mt">
+  <header><h2 id="mt">Geräte</h2><button id="close">Schließen</button></header>
+  <div id="knownbox" hidden><h3>Schon verbunden gewesen</h3><div id="known" class="stackb"></div></div>
+  <h3>Neues Gerät</h3>
+  <div class="stackb"><button id="find" class="solid">Rollen in der Nähe suchen</button><button id="all">Alle Bluetooth-Geräte anzeigen</button></div>
+  <p>Die Rolle muss eingesteckt sein und die blaue LED blinken. Sonst kurz treten.</p>
+</dialog>
 <script>
 {
 const $ = id => document.getElementById(id);
-const FTMS = 0x1826, BIKE_DATA = 0x2ad2, RES_RANGE = 0x2ad6, POWER_RANGE = 0x2ad8, CONTROL = 0x2ad9;
+// Volle UUIDs als Text: das verstehen alle Browser, auch Bluefy
+const uuid = x => '0000' + x + '-0000-1000-8000-00805f9b34fb';
+const FTMS = uuid('1826'), BIKE_DATA = uuid('2ad2'), RES_RANGE = uuid('2ad6'), POWER_RANGE = uuid('2ad8'), CONTROL = uuid('2ad9');
+let stage = '', acks = true, listening = null;
+const known = [];
+// Bluefy meldet Fehler teils als Text oder Objekt ohne message
+const why = e => {
+  if (typeof e === 'string' && e) return e;
+  if (e && (e.message || e.name)) return e.message || e.name;
+  try { const j = JSON.stringify(e); if (j && j !== '{}') return j; } catch {}
+  return 'kein Grund gemeldet';
+};
 const MODES = {
   res:   {unit: '% Widerstand', min: 0, max: 100, step: 5,  value: 20,  presets: [10, 25, 40, 60, 80]},
   grade: {unit: '% Steigung',   min: 0, max: 12,  step: 0.5, value: 1,  presets: [0, 2, 4, 6, 8]},
@@ -109,10 +133,14 @@ function command() {
 async function send(data) {
   const op = data.getUint8(0);
   let timer;
+  const bytes = new Uint8Array(data.buffer);
   const answer = new Promise(res => { waiting = {op, res}; timer = setTimeout(() => res(0), 3000); });
   try {
-    if (control.writeValueWithResponse) await control.writeValueWithResponse(data); else await control.writeValue(data);
-    return await answer;
+    if (control.writeValueWithResponse) {
+      try { await control.writeValueWithResponse(bytes); }
+      catch (e) { if (!control || !control.writeValue) throw e; await control.writeValue(bytes); }
+    } else await control.writeValue(bytes);
+    return acks ? await answer : 0;
   } finally { clearTimeout(timer); waiting = null; }
 }
 // Nur der neueste Sollwert zählt: schnelle Eingaben werden zusammengefasst
@@ -133,7 +161,7 @@ async function push() {
         : r === 2 ? 'Diesen Modus unterstützt die Rolle nicht. Bitte einen anderen wählen.'
         : 'Die Rolle hat den Wert abgelehnt (Code ' + r + ')');
     }
-  } catch (e) { say('Senden fehlgeschlagen: ' + e.message); }
+  } catch (e) { say('Senden fehlgeschlagen: ' + why(e)); }
   finally { busy = false; }
 }
 
@@ -157,7 +185,16 @@ async function range(service, id) {
   catch { return null; }
 }
 async function open() {
-  const service = await (await device.gatt.connect()).getPrimaryService(FTMS);
+  let service;
+  for (let n = 1; !service; n++) {
+    try {
+      stage = 'Bluetooth-Verbindung';
+      const server = await device.gatt.connect();
+      stage = 'Trainer-Dienst (FTMS) suchen';
+      service = await (server || device.gatt).getPrimaryService(FTMS);
+    } catch (e) { if (n >= 3 || !wanted) throw e; await sleep(800); }
+  }
+  stage = 'Werte lesen';
   const r = await range(service, RES_RANGE); if (r && r.max > r.min) resRange = r;
   const p = await range(service, POWER_RANGE); if (p && p.max > 50) { MODES.watt.max = p.max; MODES.watt.min = Math.max(0, p.min); MODES.watt.value = Math.min(p.max, Math.max(p.min, MODES.watt.value)); }
   try {
@@ -165,9 +202,11 @@ async function open() {
     data.addEventListener('characteristicvaluechanged', onData);
     await data.startNotifications();
   } catch {}
+  stage = 'Steuerkanal öffnen';
   const c = await service.getCharacteristic(CONTROL);
-  c.addEventListener('characteristicvaluechanged', onAnswer);
-  await c.startNotifications();
+  acks = true;
+  try { c.addEventListener('characteristicvaluechanged', onAnswer); await c.startNotifications(); } catch { acks = false; }
+  stage = 'Steuerung anfordern';
   control = c;
   const ok = await send(new DataView(new Uint8Array([0x00]).buffer));
   if (ok > 1) throw new Error('Die Rolle gibt die Steuerung nicht frei. Läuft noch eine andere App?');
@@ -187,7 +226,47 @@ async function lost() {
 async function keepAwake() { try { lock = await navigator.wakeLock.request('screen'); } catch {} }
 document.addEventListener('visibilitychange', () => { if (control && !document.hidden) keepAwake(); });
 
-$('connect').onclick = async () => {
+function drawKnown() {
+  $('knownbox').hidden = !known.length;
+  $('known').replaceChildren(...known.map(d => {
+    const b = document.createElement('button'), n = document.createElement('span'), t = document.createElement('small');
+    n.textContent = d.name || 'Gerät ohne Namen'; t.textContent = 'Verbinden';
+    b.append(n, t); b.onclick = () => connectTo(d); return b;
+  }));
+}
+function remember(d) { if (!known.some(k => k === d || (k.id && k.id === d.id))) known.unshift(d); drawKnown(); }
+async function connectTo(d) {
+  $('menu').close();
+  try {
+    device = d; wanted = true; draw(); say('Verbinde mit ' + (d.name || 'Gerät') + ' …');
+    await open();
+    remember(d);
+    if (listening !== d) { listening = d; d.addEventListener('gattserverdisconnected', () => { if (device === d) lost(); }); }
+  } catch (e) {
+    wanted = false; control = null;
+    try { d.gatt.disconnect(); } catch {}
+    draw(); say('Fehler bei „' + stage + '“: ' + why(e));
+  }
+}
+// Die Geräteliste selbst zeigt der Browser, Webseiten dürfen nicht allein suchen
+async function pick(...variants) {
+  let d;
+  $('menu').close(); // sonst könnte das Menü die Geräteliste verdecken
+  try {
+    say('Suche Geräte …');
+    // Lehnt der Browser eine Anfrage sofort ab, versteht er sie nicht: dann die einfachere nehmen
+    for (let i = 0; !d; i++) {
+      const start = Date.now();
+      try { d = await navigator.bluetooth.requestDevice(variants[i]); if (!d) break; }
+      catch (e) { if (i === variants.length - 1 || Date.now() - start > 400) throw e; }
+    }
+    if (!d) throw 'nichts ausgewählt';
+  } catch (e) {
+    say('Kein Gerät ausgewählt (' + why(e) + '). Ist die Rolle an und blinkt die blaue LED?'); return;
+  }
+  await connectTo(d);
+}
+$('connect').onclick = () => {
   if (wanted) {
     wanted = false; control = null;
     if (device) device.gatt.disconnect();
@@ -195,24 +274,18 @@ $('connect').onclick = async () => {
     draw(); say('Getrennt'); return;
   }
   if (!navigator.bluetooth) {
-    say('Dieser Browser kann kein Bluetooth. iPhone: Seite in der App „Bluefy“ öffnen. Android oder Computer: Chrome nehmen.'); return;
+    say('Dieser Browser kann kein Bluetooth. iPhone und iPad: Seite in der App „Bluefy“ öffnen. Android oder Computer: Chrome nehmen.'); return;
   }
-  try {
-    say('Suche Rolle …');
-    device = await navigator.bluetooth.requestDevice({
-      filters: [{services: [FTMS]}, {namePrefix: 'SUITO'}, {namePrefix: 'Suito'}, {namePrefix: 'ELITE'}], optionalServices: [FTMS]
-    });
-    wanted = true; draw(); say('Verbinde …');
-    await open();
-    device.ongattserverdisconnected = null;
-    device.removeEventListener('gattserverdisconnected', lost);
-    device.addEventListener('gattserverdisconnected', lost);
-  } catch (e) {
-    wanted = false; control = null;
-    try { device.gatt.disconnect(); } catch {}
-    draw(); say(e.name === 'NotFoundError' ? 'Keine Rolle ausgewählt' : 'Verbinden fehlgeschlagen: ' + e.message);
-  }
+  drawKnown(); $('menu').showModal();
 };
+$('close').onclick = () => $('menu').close();
+$('find').onclick = () => pick(
+  {filters: [{services: [FTMS]}, {namePrefix: 'SUITO'}, {namePrefix: 'Suito'}, {namePrefix: 'ELITE'}], optionalServices: [FTMS]},
+  {filters: [{services: [FTMS]}]},
+  {acceptAllDevices: true, optionalServices: [FTMS]});
+$('all').onclick = () => pick({acceptAllDevices: true, optionalServices: [FTMS]});
+// Manche Browser merken sich erlaubte Geräte
+(async () => { try { (await navigator.bluetooth.getDevices()).forEach(remember); } catch {} })();
 $('modes').onclick = e => { if (e.target.dataset.mode) { mode = e.target.dataset.mode; save(); draw(); push(); } };
 $('presets').onclick = e => { if (e.target.dataset.p) set(+e.target.dataset.p); };
 $('minus').onclick = () => set(MODES[mode].value - MODES[mode].step);
