@@ -32,6 +32,7 @@ dialog::backdrop{background:#0008}
 dialog h2{margin:0;font-size:22px}dialog h3{margin:18px 0 8px;font-size:16px}
 .stackb{display:grid;gap:10px}.stackb button{min-height:60px;overflow-wrap:anywhere}
 #known button{display:flex;justify-content:space-between;align-items:center;gap:12px;text-align:left}#known small{font-weight:500;flex:none}
+#kg{width:4.2em;min-height:44px;font-family:inherit;font-size:22px;font-weight:800;text-align:center;color:inherit;background:var(--bg);border:2px solid var(--ink);border-radius:12px;padding:0}
 details{background:var(--bg);border-radius:12px;padding:12px 14px}summary{cursor:pointer;font-weight:600}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -51,12 +52,18 @@ details{background:var(--bg);border-radius:12px;padding:12px 14px}summary{cursor
   <dl class="row">
     <div><dt>Leistung</dt><dd id="power">–</dd></div><div><dt>Trittfrequenz</dt><dd id="cad">–</dd></div><div><dt>Tempo</dt><dd id="speed">–</dd></div>
   </dl>
+  <dl class="row">
+    <div><dt>Kalorien (kcal)</dt><dd id="kcal">0</dd></div><div><dt>Fahrzeit</dt><dd id="time">0:00</dd></div>
+    <div><dt><label for="kg">Gewicht (kg)</label></dt><dd><input id="kg" inputmode="decimal" enterkeyhint="done" autocomplete="off" maxlength="5"></dd></div>
+  </dl>
+  <button id="reset">Neue Fahrt</button>
   <details><summary>Hilfe</summary>
     <p>Rolle einstecken, kurz treten, „Verbinden“ tippen und im Menü „Rollen in der Nähe suchen“ wählen. Andere Apps wie Zwift oder My E-Training vorher ganz schließen: Die Rolle erlaubt nur eine Bluetooth-Verbindung.</p>
     <p>Falls „Widerstand“ nichts bewirkt oder falsch reagiert, hier das Datenformat umstellen oder den Modus „Steigung“ nehmen.</p>
     <label for="format">Datenformat Widerstand</label>
     <select id="format"><option value="16">Standard (16 Bit)</option><option value="8">Alternativ (8 Bit)</option></select>
-    <p>Version 5</p>
+    <p>Kalorien: geschätzter Gesamtverbrauch aus deiner gemessenen Leistung und deinem Gewicht (ACSM-Formel fürs Radfahren). Gezählt wird nur, während du trittst.</p>
+    <p>Version 6</p>
   </details>
 </main>
 <dialog id="menu" aria-labelledby="mt">
@@ -165,6 +172,25 @@ async function push() {
   finally { busy = false; }
 }
 
+// Kalorien nach ACSM: VO2 [ml/min] = 10,8 × Watt + 7 × kg; 1 l Sauerstoff entspricht rund 5 kcal
+let ride = {ws: 0, sec: 0}, kg = 75, lastTick = 0, lastSave = 0;
+try {
+  const o = JSON.parse(localStorage.getItem('fahrt') || '{}');
+  if (o.kg >= 30 && o.kg <= 250) kg = o.kg;
+  if (o.ws >= 0 && o.sec >= 0) ride = {ws: o.ws, sec: o.sec};
+} catch {}
+const saveRide = () => { try { localStorage.setItem('fahrt', JSON.stringify({...ride, kg})); } catch {} };
+function drawRide() {
+  const t = Math.floor(ride.sec), h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, p = x => String(x).padStart(2, '0');
+  $('kcal').textContent = Math.round((10.8 * ride.ws + 7 * kg * ride.sec) / 60 / 1000 * 5);
+  $('time').textContent = (h ? h + ':' + p(m) : m) + ':' + p(t % 60);
+}
+function count(watt) {
+  const now = Date.now(), dt = lastTick ? (now - lastTick) / 1000 : 0;
+  lastTick = now;
+  if (watt > 0 && dt > 0 && dt < 5) { ride.ws += watt * dt; ride.sec += dt; drawRide(); }
+  if (now - lastSave > 5000) { lastSave = now; saveRide(); }
+}
 function onData(e) {
   const d = e.target.value, f = d.getUint16(0, true);
   let i = 2;
@@ -174,7 +200,7 @@ function onData(e) {
   if (f & 8) i += 2;
   if (f & 16) i += 3;
   if (f & 32) i += 2;
-  if (f & 64) $('power').textContent = d.getInt16(i, true) + ' W';
+  if (f & 64) { const w = d.getInt16(i, true); $('power').textContent = w + ' W'; count(w); }
 }
 function onAnswer(e) {
   const d = e.target.value;
@@ -213,6 +239,7 @@ async function open() {
   draw(); keepAwake(); await push();
 }
 async function lost() {
+  lastTick = 0; saveRide();
   control = null;
   ['power', 'cad', 'speed'].forEach(i => { $(i).textContent = '–'; });
   for (let n = 1; wanted && n <= 5; n++) {
@@ -294,6 +321,21 @@ $('slider').oninput = e => set(+e.target.value);
 $('val').onfocus = e => e.target.select();
 $('val').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
 $('val').onchange = e => { const v = parseFloat(e.target.value.replace(',', '.')); if (Number.isFinite(v)) set(v); else draw(); };
+$('kg').onchange = e => {
+  const v = parseFloat(e.target.value.replace(',', '.'));
+  if (v >= 30 && v <= 250) kg = Math.round(v * 10) / 10; else say('Bitte ein Gewicht zwischen 30 und 250 kg eingeben');
+  e.target.value = fmt(kg); saveRide(); drawRide();
+};
+$('kg').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
+let sure = 0;
+$('reset').onclick = () => {
+  if (Date.now() - sure > 4000) {
+    sure = Date.now(); $('reset').textContent = 'Wirklich auf null? Nochmal tippen';
+    setTimeout(() => { $('reset').textContent = 'Neue Fahrt'; }, 4000); return;
+  }
+  sure = 0; ride = {ws: 0, sec: 0}; lastTick = 0; $('reset').textContent = 'Neue Fahrt'; saveRide(); drawRide();
+};
+$('kg').value = fmt(kg); drawRide();
 $('format').onchange = () => { save(); push(); };
 draw();
 }
